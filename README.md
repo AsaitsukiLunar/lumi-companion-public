@@ -1,8 +1,8 @@
 ---
-版本: 0.3.22-beta.1
+版本: 0.3.24-beta.1
 生成/整理时间: 2026-11-11 (Asia/Shanghai)
-最后更新时间: 2026-11-17 (Asia/Shanghai)
-内容覆盖截至: 2026-11-17
+最后更新时间: 2026-12-01 (Asia/Shanghai)
+内容覆盖截至: 2026-12-01
 来源类型: RAW｜发布需求与角色素材；LOCAL-WORK｜Lumi 源码及本地验证
 来源平台 / Project / Agent: Codex Desktop / Lumi Companion / Codex
 本次整理节点: Windows / Codex Desktop / Codex
@@ -22,7 +22,8 @@ Lumi 是 Windows x64 桌宠。它可以跟随鼠标视线、显示本机 Agent �
 ## 本地集成
 
 - **Codex** 根据当前账号在本机的活动记录显示任务，兼容新旧桌面端的账号存储。用量卡显示额度快照和采样时间。
-- **WorkBuddy** 读取状态桥的 `wb-state.json` 和 `wb-events.jsonl`。当且仅当发现一个已配置状态桥的 WorkBuddy 工作区时自动接入。可以将环境变量 `LUMI_WORKBUDDY_BRIDGE_DIR` 指向指定工作区的 `.workbuddy\lumi` 文件夹。WorkBuddy 侧需要有提供状态桥的发布程序。
+- **Hermes** 自动识别默认档及各本机 profile 的桌面会话。气泡按来源显示处理中及已完成轮次，点击角色可确认。读取限于本机状态元数据。
+- **WorkBuddy** 使用本机会话状态补足处理中信号，并 读取状态桥的 `wb-state.json` 和 `wb-events.jsonl`。当且仅当发现一个已配置状态桥的 WorkBuddy 工作区时自动接入。可以将环境变量 `LUMI_WORKBUDDY_BRIDGE_DIR` 指向指定工作区的 `.workbuddy\lumi` 文件夹。WorkBuddy 侧需要有提供状态桥的发布程序。
 - **ComfyUI** 默认连接本机 `127.0.0.1:8188`。可以查看队列、历史和输出目录。单个任务运行时，「节点步数」模式会根据近期成功任务的耗时估算剩余时间。若要读取其他客户端提交的节点步数，可将 [可选只读监测节点](tools/comfyui_lumi_monitor) 放进本机 ComfyUI 的 `custom_nodes` 并重启 ComfyUI。
 
 点击或拖动 Lumi 可以确认已结束的回合。仍在执行的任务会继续显示。任务感知和历史保存可在设置里调整。

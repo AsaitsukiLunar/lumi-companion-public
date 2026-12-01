@@ -1,10 +1,10 @@
 /*
 Traceability metadata
-Version: 0.3.22-beta.1
+Version: 0.3.14-preview
 Generated: 2026-07-25 (Asia/Shanghai)
-Last updated / content coverage through: 2026-11-17 (Asia/Shanghai)
-Source type: RAW (user feedback), LOCAL-WORK, LOCAL-AGENT
-Original sources: Lumi host, WorkBuddy state bridge, and GitHub release checks
+Last updated / content coverage through: 2026-11-11 (Asia/Shanghai)
+Source type: LOCAL-WORK, LOCAL-AGENT
+Original sources: Lumi host baseline; WorkBuddy / 个人助手-小Q / state bridge handoff V1.0
 Organizing node: Windows / Codex Desktop / Lumi independent companion / Codex
 */
 
@@ -42,12 +42,16 @@ public sealed class LumiApplicationHost : IDisposable
     private readonly LocalCodexTaskSource _taskSource = new();
     private readonly CompletionHistoryService _completionHistory;
     private readonly LocalWorkBuddyTaskSource _workBuddyTaskSource = new();
+    private readonly NativeWorkBuddySessionSource _workBuddySessions = new();
+    private readonly LocalHermesTaskSource _hermesSource = new();
     private readonly WorkBuddyCompletionHistory _workBuddyCompletionHistory;
     private CompletionHistoryWindow? _completionHistoryWindow;
     private ComfyUiStatusWindow? _comfyUiStatusWindow;
     private readonly CancellationTokenSource _taskStatusCancellation = new();
     private LocalTaskStatusCoordinator? _taskStatusCoordinator;
-    private LocalTaskStatusCoordinator? _workBuddyTaskStatusCoordinator;
+    private WorkBuddySessionCoordinator? _workBuddyTaskStatusCoordinator;
+    private HermesTaskCoordinator? _hermesTaskCoordinator;
+    private int _hermesObservationGeneration;
     private int _taskStatusReadActive;
     private readonly AudioPeakMonitor _audioMonitor;
     private readonly CodexUsageService _codexUsageService;
@@ -122,7 +126,8 @@ public sealed class LumiApplicationHost : IDisposable
     {
         _behavior = new BehaviorController(_settings);
         _taskStatusCoordinator = new LocalTaskStatusCoordinator(_behavior);
-        _workBuddyTaskStatusCoordinator = new LocalTaskStatusCoordinator(_behavior, source: LocalWorkBuddyTaskSource.SourceId);
+        _workBuddyTaskStatusCoordinator = new WorkBuddySessionCoordinator(_behavior);
+        _hermesTaskCoordinator = new HermesTaskCoordinator(_behavior);
         _behavior.VisualStateChanged += OnVisualStateChanged;
 
         _window = new CompanionWindow(_catalog, _settings);
@@ -447,14 +452,33 @@ public sealed class LumiApplicationHost : IDisposable
                 _completionHistory.SetSourceUnavailable();
                 _taskStatusCoordinator?.Disconnect();
                 DisconnectWorkBuddy();
+                _hermesTaskCoordinator?.Disconnect();
                 return;
             }
-            await Task.WhenAll(RefreshCodexTaskStatusAsync(), RefreshWorkBuddyTaskStatusAsync());
+            await Task.WhenAll(RefreshCodexTaskStatusAsync(), RefreshWorkBuddyTaskStatusAsync(), RefreshHermesTaskStatusAsync());
         }
         finally { Interlocked.Exchange(ref _taskStatusReadActive, 0); }
     }
 
     private bool CanReadTaskStatus => !_disposed && !_sessionPaused && !_settings.SensorsPaused;
+
+    private async Task RefreshHermesTaskStatusAsync()
+    {
+        int generation = _hermesObservationGeneration;
+        try
+        {
+            var profiles = await _hermesSource.ReadAsync(_taskStatusCancellation.Token);
+            if (CanReadTaskStatus && generation == _hermesObservationGeneration)
+                _hermesTaskCoordinator?.Apply(profiles);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            if (!CanReadTaskStatus || generation != _hermesObservationGeneration) return;
+            _hermesTaskCoordinator?.Disconnect();
+            _storage.WriteError("hermes-task-status", new InvalidOperationException(ex.GetType().Name));
+        }
+    }
 
     private async Task RefreshCodexTaskStatusAsync()
     {
@@ -484,8 +508,9 @@ public sealed class LumiApplicationHost : IDisposable
         try
         {
             WorkBuddyTaskReadResult result = await _workBuddyTaskSource.ReadAsync(_taskStatusCancellation.Token);
+            var sessions = await _workBuddySessions.ReadAsync(_taskStatusCancellation.Token);
             if (!CanReadTaskStatus) return;
-            _workBuddyTaskStatusCoordinator?.Apply(result);
+            _workBuddyTaskStatusCoordinator?.Apply(result, sessions);
             if (result.CompletionEventsAvailable && result.ScopeKey is { } scope)
                 _workBuddyCompletionHistory.Apply(scope, result.CompletionEvents);
             else
@@ -708,7 +733,12 @@ public sealed class LumiApplicationHost : IDisposable
         bool paused = _sessionPaused || _settings.SensorsPaused;
         _completionHistory.SetObservationPaused(paused);
         _workBuddyCompletionHistory.SetObservationPaused(paused);
-        if (paused) DisconnectWorkBuddy();
+        if (paused)
+        {
+            DisconnectWorkBuddy();
+            _hermesObservationGeneration++;
+            _hermesTaskCoordinator?.Disconnect();
+        }
     }
 
     private void OnVisualStateChanged(object? sender, VisualStateChangedEventArgs e)

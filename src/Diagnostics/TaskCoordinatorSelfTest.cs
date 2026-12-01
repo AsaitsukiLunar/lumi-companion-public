@@ -1,4 +1,4 @@
-// Version: 0.3.14-preview. Generated: 2026-10-30; updated/coverage: 2026-11-11 (Asia/Shanghai).
+// Generated: 2026-10-30; updated/coverage: 2026-11-26 (Asia/Shanghai). WorkBuddy bridge compatibility regression.
 // Source: LOCAL-WORK / Windows / Codex Desktop / Codex. Original: current user state linkage and startup/account isolation.
 using LumiCompanion.Animation;
 using LumiCompanion.Behavior;
@@ -78,6 +78,12 @@ public static class TaskCoordinatorSelfTest
                 "workbuddy-fixture-scope", null, []) { UpdatedAt = updatedAt };
         }
 
+        var priorCompletion = Result("historical", AgentTaskState.Completed, clock.GetUtcNow().AddDays(-1));
+        coordinator.Apply(priorCompletion);
+        coordinator.Apply(priorCompletion);
+        if ((behavior.GetTaskState().WorkBuddyProgress?.CompletedCount ?? 0) != 0)
+            throw new InvalidOperationException("A terminal selected from the existing WorkBuddy journal must remain silent on startup.");
+        clock.Advance(1);
         coordinator.Apply(Result("one", AgentTaskState.Running, clock.GetUtcNow()));
         clock.Advance(1);
         DateTimeOffset terminalAt = clock.GetUtcNow();

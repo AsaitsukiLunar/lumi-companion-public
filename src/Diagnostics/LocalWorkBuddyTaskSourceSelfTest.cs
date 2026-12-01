@@ -1,7 +1,7 @@
 /*
 Traceability metadata
-Version: 1.2
-Generated / Last updated / Content coverage through: 2026-11-11 (Asia/Shanghai)
+Version: 1.3
+Generated: 2026-11-11; updated / content coverage through: 2026-11-26 (Asia/Shanghai)
 Source type: LOCAL-WORK | WorkBuddy bridge adapter regression checks
 Organizing node: Windows / Codex Desktop / Codex / Lumi independent companion
 Original sources: WorkBuddy bridge handoff V1.0 and synthetic protocol fixtures
@@ -85,6 +85,61 @@ public static class LocalWorkBuddyTaskSourceSelfTest
             File.Delete(otherStatePath);
             Check(ReadDiscovered().ScopeKey == running.ScopeKey,
                 "auto-discovery reconnects when just one published bridge is available again");
+
+            File.WriteAllText(statePath, Row("running", false));
+            Check(Read() is { BridgeState: "running", Snapshot.State: AgentTaskState.Running } compact &&
+                compact.ScopeKey == running.ScopeKey && compact.UpdatedAt == clock.GetUtcNow(),
+                "event-shaped snapshot in the standard directory reconnects the same workspace");
+            // The same bytes copied into a custom directory cannot inherit a publisher/workspace identity.
+            string customStatePath = Path.Combine(temporary, "wb-state.json");
+            try
+            {
+                File.Copy(statePath, customStatePath);
+                var custom = new LocalWorkBuddyTaskSource(temporary, clock);
+                Check(custom.ReadAsync(CancellationToken.None).GetAwaiter().GetResult().Snapshot is null,
+                    "compact snapshots outside the standard directory require explicit identity and timing");
+            }
+            finally { File.Delete(customStatePath); }
+
+            DateTimeOffset compactAt = clock.GetUtcNow();
+            clock.Advance(TimeSpan.FromMinutes(15));
+            Check(Read() is { BridgeState: "expired", Snapshot.State: AgentTaskState.Unknown } expired &&
+                expired.UpdatedAt == compactAt, "polling does not renew a compact writer's original lease");
+
+            foreach (var terminal in new[] { ("completed", AgentTaskState.Completed), ("failed", AgentTaskState.Failed),
+                ("cancelled", AgentTaskState.Idle) })
+            {
+                File.WriteAllText(eventsPath, string.Join("\n",
+                    Row(terminal.Item1, false, ("turnId", "later"), ("turnSeq", 2)),
+                    Row("completed", false, ("turnId", "historic"), ("at", compactAt.ToUnixTimeMilliseconds() - 1)),
+                    Row("failed", false, ("workspace", "foreign")),
+                    Row("completed", false, ("at", clock.GetUtcNow().AddSeconds(1).ToUnixTimeMilliseconds()))) + "\n");
+                var merged = Read();
+                Check(merged.ScopeKey == running.ScopeKey && merged.TurnSeq == 2 && merged.BridgeState == terminal.Item1 &&
+                    merged.Snapshot?.State == terminal.Item2 && merged.Snapshot.TaskId == "session-a/later" &&
+                    merged.UpdatedAt == clock.GetUtcNow(), "newest valid terminal supersedes the stale snapshot: " + terminal.Item1);
+                Check(merged.CompletionEvents.Count == (terminal.Item2 == AgentTaskState.Completed ? 2 : 1),
+                    "failed and cancelled terminals never count as completed rounds");
+            }
+            foreach (var invalid in new[] { Row("running", false, ("source", "other")),
+                Row("running", false, ("workspace", "other")), Row("running", false, ("at", -1)),
+                Row("running", false, ("at", clock.GetUtcNow().AddSeconds(1).ToUnixTimeMilliseconds())),
+                Row("running", false, ("updatedAt", "bad")), Row("running", false, ("leaseMs", 0)) })
+            {
+                File.WriteAllText(statePath, invalid);
+                Check(Read() is { Snapshot: null, CompletionEventsAvailable: true },
+                    "a valid journal does not restore live display from a rejected snapshot");
+            }
+            File.Delete(statePath);
+            Check(Read() is { Snapshot: null, CompletionEventsAvailable: true }, "no snapshot disconnects live display even with history");
+            clock.Advance(TimeSpan.FromSeconds(2));
+            File.WriteAllText(statePath, Row("running", false, ("turnId", "fresh")));
+            Check(Read() is { BridgeState: "running", Snapshot.TaskId: "session-a/fresh" },
+                "a newer live turn wins over prior journal records");
+            File.WriteAllText(eventsPath, Row("completed", false, ("turnId", "fresh")) + "\n");
+            Check(Read() is { BridgeState: "completed", Snapshot.TaskId: "session-a/fresh" },
+                "a terminal for the same turn can share the snapshot timestamp");
+            File.Delete(eventsPath);
 
             Snapshot("running", ("sessionId", "session-b"), ("turnSeq", 2));
             var changedSession = Read();

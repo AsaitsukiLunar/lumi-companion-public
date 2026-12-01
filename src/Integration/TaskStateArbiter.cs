@@ -65,6 +65,8 @@ public sealed class TaskStateArbiter
         { Progress = ConversationProgress.FromStates(states.Select(task => task.State)) };
     }
 
+    internal void Forget(string source, string taskId) => _tasks.Remove((source, taskId));
+
     public void Disconnect(string source)
     {
         foreach (var key in _tasks.Keys.Where(k => k.Source == source).ToArray()) _tasks.Remove(key);

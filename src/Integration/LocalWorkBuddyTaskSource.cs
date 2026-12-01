@@ -1,7 +1,7 @@
 /*
 Traceability metadata
-Version: 1.2
-Generated / Last updated / Content coverage through: 2026-11-11 (Asia/Shanghai)
+Version: 1.3
+Generated: 2026-11-11; updated / content coverage through: 2026-11-26 (Asia/Shanghai)
 Source type: RAW | user WorkBuddy integration request; LOCAL-AGENT | WorkBuddy bridge handoff; LOCAL-WORK | Lumi adapter
 Organizing node: Windows / Codex Desktop / Codex / Lumi independent companion
 Original sources: WorkBuddy Desktop bridge handoff V1.0 and observed local bridge files
@@ -33,6 +33,7 @@ public sealed class LocalWorkBuddyTaskSource
     private const int MaximumSnapshotBytes = 16 * 1024;
     private const int MaximumEventBytes = 4 * 1024 * 1024;
     private static readonly TimeSpan DisplayLease = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan CompactRunningLease = TimeSpan.FromMinutes(15);
     private readonly string? _configuredDirectory;
     private readonly string? _discoveryRoot;
     private readonly TimeProvider _timeProvider;
@@ -67,7 +68,13 @@ public sealed class LocalWorkBuddyTaskSource
         DateTimeOffset now = _timeProvider.GetUtcNow();
         var snapshot = ReadSnapshot(snapshotBytes, now, expectedWorkspace);
         string? workspace = expectedWorkspace ?? snapshot?.Workspace;
-        var (eventsAvailable, events) = ReadCompletionEvents(eventBytes, now, cancellationToken, workspace);
+        var (eventsAvailable, events, latestTerminal) = ReadCompletionEvents(eventBytes, now, cancellationToken, workspace);
+        // A missing or rejected snapshot disconnects live display. The journal may still serve history.
+        if (snapshot is not null && latestTerminal is not null &&
+            (latestTerminal.UpdatedAt > snapshot.UpdatedAt ||
+             (latestTerminal.UpdatedAt == snapshot.UpdatedAt && latestTerminal.Snapshot.TaskId == snapshot.Snapshot.TaskId &&
+              snapshot.BridgeState is "running" or "waiting_user" or "expired")))
+            snapshot = latestTerminal;
         return new(snapshot?.Snapshot,
             snapshot is not null || eventsAvailable ? ScopeKey(directory, expectedWorkspace is null ? workspace : null) : null,
             snapshot?.BridgeState, events)
@@ -120,7 +127,9 @@ public sealed class LocalWorkBuddyTaskSource
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(SourceId + "\n" + scope)));
     }
 
-    private static (AgentTaskSnapshot Snapshot, string BridgeState, int TurnSeq, DateTimeOffset UpdatedAt, string Workspace)? ReadSnapshot(
+    private sealed record BridgeReading(AgentTaskSnapshot Snapshot, string BridgeState, int TurnSeq, DateTimeOffset UpdatedAt, string Workspace);
+
+    private static BridgeReading? ReadSnapshot(
         byte[]? bytes, DateTimeOffset now, string? expectedWorkspace)
     {
         if (bytes is null) return null;
@@ -128,13 +137,30 @@ public sealed class LocalWorkBuddyTaskSource
         {
             using var document = JsonDocument.Parse(WithoutBom(bytes));
             var root = document.RootElement;
-            if (root.ValueKind != JsonValueKind.Object || !Matches(root, "schema", Schema) ||
-                !Matches(root, "source", WriterSource) || ReadString(root, "workspace") is not { } workspace ||
-                !IsWorkspaceName(workspace) || (expectedWorkspace is not null && workspace != expectedWorkspace) ||
-                ReadTurn(root) is not { } turn || !TryReadTimestamp(root, "updatedAt", now, out var updatedAt) ||
-                !TryReadInteger(root, "leaseMs", out long leaseMs) || leaseMs <= 0 ||
-                leaseMs > DateTimeOffset.MaxValue.ToUnixTimeMilliseconds() - updatedAt.ToUnixTimeMilliseconds())
+            if (root.ValueKind != JsonValueKind.Object || !Matches(root, "schema", Schema) || ReadTurn(root) is not { } turn)
                 return null;
+
+            DateTimeOffset updatedAt;
+            long leaseMs;
+            string? workspace;
+            if (expectedWorkspace is not null && !root.TryGetProperty("updatedAt", out _) && !root.TryGetProperty("leaseMs", out _))
+            {
+                // The compact writer publishes event-shaped snapshots inside <workspace>/.workbuddy/lumi.
+                workspace = expectedWorkspace;
+                if ((root.TryGetProperty("source", out _) && !Matches(root, "source", WriterSource)) ||
+                    (root.TryGetProperty("workspace", out _) && !Matches(root, "workspace", workspace)) ||
+                    !TryReadTimestamp(root, "at", now, out updatedAt)) return null;
+                leaseMs = (long)CompactRunningLease.TotalMilliseconds;
+            }
+            else
+            {
+                workspace = ReadString(root, "workspace");
+                if (!Matches(root, "source", WriterSource) || workspace is null || !IsWorkspaceName(workspace) ||
+                    (expectedWorkspace is not null && workspace != expectedWorkspace) ||
+                    !TryReadTimestamp(root, "updatedAt", now, out updatedAt) || !TryReadInteger(root, "leaseMs", out leaseMs) ||
+                    leaseMs <= 0 || leaseMs > DateTimeOffset.MaxValue.ToUnixTimeMilliseconds() - updatedAt.ToUnixTimeMilliseconds())
+                    return null;
+            }
 
             string? bridgeState = ReadString(root, "state");
             AgentTaskState state = bridgeState switch
@@ -163,17 +189,17 @@ public sealed class LocalWorkBuddyTaskSource
                 }
             }
 
-            return (new(SourceId, turn.TaskId, state, now, expiresAt), bridgeState, turn.Sequence, updatedAt, workspace);
+            return new(new(SourceId, turn.TaskId, state, now, expiresAt), bridgeState, turn.Sequence, updatedAt, workspace);
         }
         catch (Exception error) when (error is JsonException or InvalidOperationException) { return null; }
     }
 
-    private static (bool Available, IReadOnlyList<ObservedCompletionEvent> Events) ReadCompletionEvents(
+    private static (bool Available, IReadOnlyList<ObservedCompletionEvent> Events, BridgeReading? LatestTerminal) ReadCompletionEvents(
         byte[]? bytes, DateTimeOffset now, CancellationToken cancellationToken, string? workspace)
     {
-        if (bytes is null || workspace is null) return (false, []);
+        if (bytes is null || workspace is null) return (false, [], null);
         var completed = new Dictionary<string, ObservedCompletionEvent>(StringComparer.Ordinal);
-        bool foundValidEvent = false;
+        BridgeReading? latestTerminal = null;
         bool hasContent = false;
         var remaining = WithoutBom(bytes);
         while (!remaining.IsEmpty)
@@ -202,7 +228,17 @@ public sealed class LocalWorkBuddyTaskSource
 
                 string? state = ReadString(root, "state");
                 if (state is not ("completed" or "failed" or "cancelled")) continue;
-                foundValidEvent = true;
+                if (latestTerminal is null || eventAt >= latestTerminal.UpdatedAt)
+                {
+                    AgentTaskState terminalState = state switch
+                    {
+                        "completed" => AgentTaskState.Completed,
+                        "failed" => AgentTaskState.Failed,
+                        _ => AgentTaskState.Idle
+                    };
+                    latestTerminal = new(new(SourceId, turn.TaskId, terminalState, now, now + DisplayLease),
+                        state, turn.Sequence, eventAt, workspace);
+                }
                 if (state == "completed" &&
                     (!completed.TryGetValue(turn.TaskId, out var previous) || eventAt < previous.EventAt))
                     completed[turn.TaskId] = new(SourceId, turn.TaskId, turn.TurnId, "turn:" + turn.TurnId, eventAt);
@@ -210,7 +246,7 @@ public sealed class LocalWorkBuddyTaskSource
             catch (Exception error) when (error is JsonException or InvalidOperationException)
             { /* Invalid JSON or string encoding does not invalidate the other complete records. */ }
         }
-        return (foundValidEvent || !hasContent, completed.Values.ToArray());
+        return (latestTerminal is not null || !hasContent, completed.Values.ToArray(), latestTerminal);
     }
 
     private static TurnIdentity? ReadTurn(JsonElement root)

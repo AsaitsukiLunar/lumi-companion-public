@@ -25,11 +25,34 @@ public static class Program
     {
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 
+        if (TryGetArgumentValue(args, "--hermes-status", out string? hermesReport))
+        {
+            var profiles = new LocalHermesTaskSource().ReadAsync(CancellationToken.None).GetAwaiter().GetResult();
+            var behavior = new Behavior.BehaviorController(new LumiSettings());
+            new HermesTaskCoordinator(behavior).Apply(profiles);
+            var progress = behavior.GetTaskState().ProgressBySource?.GetValueOrDefault(LocalHermesTaskSource.SourceId);
+            string path = Path.GetFullPath(hermesReport ?? "hermes-status.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, JsonSerializer.Serialize(new
+            {
+                _metadata = new TraceMetadata(),
+                readableProfiles = profiles.Count,
+                recentCompletedTurns = profiles.Sum(profile => profile.Turns.Count(turn => turn.State == AgentTaskState.Completed)),
+                processingSessions = progress?.ProcessingCount ?? 0,
+                pendingCompletionsOnStartup = progress?.CompletedCount ?? 0
+            }, new JsonSerializerOptions { WriteIndented = true }));
+            return profiles.Count > 0 ? 0 : 2;
+        }
+
         if (TryGetArgumentValue(args, "--workbuddy-status", out string? workBuddyReport))
         {
             var history = new WorkBuddyCompletionHistory(enabled: true);
             WorkBuddyTaskReadResult result = new LocalWorkBuddyTaskSource().ReadAsync(CancellationToken.None)
                 .GetAwaiter().GetResult();
+            var sessions = new NativeWorkBuddySessionSource().ReadAsync(CancellationToken.None).GetAwaiter().GetResult();
+            var behavior = new Behavior.BehaviorController(new LumiSettings());
+            new WorkBuddySessionCoordinator(behavior).Apply(result, sessions);
+            var progress = behavior.GetTaskState().WorkBuddyProgress;
             if (result.CompletionEventsAvailable && result.ScopeKey is { } scope)
                 history.Apply(scope, result.CompletionEvents);
             CompletionHistorySnapshot snapshot = history.Read();
@@ -41,10 +64,13 @@ public static class Program
                 statusAvailable = result.Snapshot is not null,
                 status = result.BridgeState,
                 result.TurnSeq,
+                nativeSessionsAvailable = sessions is not null,
+                nativeWorking = sessions?.Count(session => session.State == AgentTaskState.Running),
+                processingSessions = progress?.ProcessingCount ?? 0,
                 completionEventsAvailable = snapshot.Available,
                 snapshot.ThisLaunch, snapshot.Today, snapshot.Total
             }, new JsonSerializerOptions { WriteIndented = true }));
-            return result.Snapshot is not null && snapshot.Available ? 0 : 2;
+            return sessions is not null || (result.Snapshot is not null && snapshot.Available) ? 0 : 2;
         }
 
         if (TryGetArgumentValue(args, "--comfyui-status", out string? comfyUiReport))
@@ -81,6 +107,10 @@ public static class Program
             CodexUsageSelfTest.Run();
             LocalTaskSourceSelfTest.Run();
             LocalWorkBuddyTaskSourceSelfTest.Run();
+            NativeWorkBuddySessionSourceSelfTest.Run();
+            WorkBuddySessionCoordinatorSelfTest.Run();
+            LocalHermesTaskSourceSelfTest.Run();
+            HermesCoordinatorSelfTest.Run();
             TaskCoordinatorSelfTest.Run();
             BodyHoverSelfTest.Run();
             ComfyUiEtaSelfTest.Run();

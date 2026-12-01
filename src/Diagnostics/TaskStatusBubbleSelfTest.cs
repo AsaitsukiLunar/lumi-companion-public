@@ -1,6 +1,6 @@
 /*
-Version: 0.3.21-preview
-Generated: 2026-10-30; updated/coverage: 2026-11-17 (Asia/Shanghai)
+Version: 0.3.24-preview
+Generated: 2026-10-30; updated/coverage: 2026-11-29 (Asia/Shanghai)
 Source: RAW (user task bubble requirements), LOCAL-WORK (synthetic WPF and geometry tests).
 Node: Windows / Codex Desktop / Codex. Original source: current Lumi conversation.
 */
@@ -271,6 +271,16 @@ public static class TaskStatusBubbleSelfTest
                 "mixed bubble preserves both Codex lines and uses the same completion wording for WorkBuddy");
             SaveComposition(Path.Combine(directory, "bubble-codex-workbuddy.png"), pet, bubble);
             renders.Add("bubble-codex-workbuddy.png");
+
+            var hermesBehavior = new BehaviorController(new LumiSettings());
+            new HermesTaskCoordinator(hermesBehavior).Apply([new HermesProfileRead("fixture",
+                [new HermesTurn("session", "1", AgentTaskState.Running, DateTimeOffset.UtcNow)])]);
+            bubble.SetTaskState(hermesBehavior.GetTaskState());
+            Pump();
+            Check(bubble.IsVisible && ((System.Windows.Controls.TextBlock)((System.Windows.Controls.Border)bubble.Content).Child).Text
+                == "Hermes · 正在处理 1 条对话", "a running Hermes turn renders its own source in the companion window");
+            SaveComposition(Path.Combine(directory, "bubble-hermes.png"), pet, bubble);
+            renders.Add("bubble-hermes.png");
 
             var sharedBehavior = new BehaviorController(new LumiSettings());
             void Report(string source, string task, string turn, AgentTaskState taskState)

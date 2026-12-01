@@ -135,6 +135,24 @@ public sealed class BehaviorController
             _terminalResults[key] = task;
     }
 
+    // A session that disappears from both read-only sources has no live status. Keep
+    // previously observed terminal notifications until the user's normal acknowledgement.
+    internal void ForgetLiveTask(string source, string taskId)
+    {
+        _conversationBatch.Remove((source, taskId));
+        _taskObservations.Remove((source, taskId));
+        _sourceArbiter.Forget(source, taskId);
+        Tick();
+    }
+
+    /// <summary>A disconnected profile loses its pending notifications and live tasks together.</summary>
+    internal void ForgetTask(string source, string taskId)
+    {
+        foreach (var key in _terminalResults.Keys.Where(key => key.Source == source && key.TaskId == taskId).ToArray())
+            _terminalResults.Remove(key);
+        ForgetLiveTask(source, taskId);
+    }
+
     public void DisconnectTaskSource(string source)
     {
         _sourceArbiter.Disconnect(source);
